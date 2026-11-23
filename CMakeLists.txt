@@ -142,6 +142,12 @@ if(ITF_CUDA_ENABLED)
   # The accelerator backend is a shared library so that the toolkit
   # dependency is resolved inside it and never leaks into the exported package.
   add_library(itf_accel SHARED src/accel_common.cpp src/accel_cuda_host.cpp src/accel_cuda.cu)
+  # The CUDA runtime CMake links by default is built against the static C runtime.
+  # Without this, the link of this library gets LNK4098 (LIBCMT
+  # conflicts with the DLL runtime the project uses).
+  if(MSVC)
+    target_link_options(itf_accel PRIVATE /NODEFAULTLIB:LIBCMT)
+  endif()
   set_target_properties(
     itf_accel
     PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON WINDOWS_EXPORT_ALL_SYMBOLS ON
