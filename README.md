@@ -347,7 +347,8 @@ tests/             unit, integration, property, concurrency, adversarial, persis
 docs/              architecture, policy, persistence, protocol and test documentation
 ```
 
-Test inventory: **20 suites, 3121 checks, 0 failures** in the Release configuration; the same suites
+Test inventory: **20 suites, 3121 checks, 0 failures** in the Release configuration, and five
+contract suites with one case for each documented promise that was once broken; the same suites
 pass in Debug and under AddressSanitizer.
 
 ## License

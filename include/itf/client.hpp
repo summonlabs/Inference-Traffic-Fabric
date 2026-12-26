@@ -104,6 +104,13 @@ class Client {
 
  private:
   Status handshake(const ClientConfig& config);
+  /// Reads one frame. A stream that breaks off inside a frame is closed: what
+  /// follows on it could not be told apart from the rest of that frame.
+  Status read_frame(wire::FrameHeader& frame, std::vector<std::uint8_t>& payload);
+  /// The body of a frame of the expected type, or the error it reports.
+  static Result<std::vector<std::uint8_t>> open_reply(const wire::FrameHeader& frame,
+                                                      std::vector<std::uint8_t> payload,
+                                                      wire::MessageType expected_type);
 
   TcpStream stream_;
   wire::HelloResponse hello_;

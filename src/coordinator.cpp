@@ -4,7 +4,9 @@
 #include "itf/coordinator.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <string>
+#include <unordered_set>
 #include <utility>
 
 #include "itf/persistence.hpp"
@@ -38,6 +40,30 @@ template <class Tag>
 [[nodiscard]] IntegrityClass max_integrity(IntegrityClass a, IntegrityClass b) noexcept {
   return static_cast<std::uint16_t>(a) >= static_cast<std::uint16_t>(b) ? a : b;
 }
+
+/// True when `bytes` more would pass the limit. Written without a sum, because
+/// the byte count is the caller's and may be as large as the type allows.
+[[nodiscard]] bool exceeds(std::uint64_t used, std::uint64_t bytes, std::uint64_t limit) noexcept {
+  return bytes > limit || used > limit - bytes;
+}
+
+[[nodiscard]] std::uint64_t add_saturating(std::uint64_t a, std::uint64_t b) noexcept {
+  std::uint64_t sum = 0;
+  return checked_add(a, b, sum) ? sum : UINT64_MAX;
+}
+
+/// The instant a duration after `start`; unset for no duration, and the last
+/// instant there is for one that reaches beyond it.
+[[nodiscard]] Instant instant_after(std::int64_t start, std::uint64_t duration_nanos) noexcept {
+  if (duration_nanos == 0) return Instant();
+  const std::int64_t latest = std::numeric_limits<std::int64_t>::max();
+  const std::uint64_t room = start >= 0 ? static_cast<std::uint64_t>(latest - start)
+                                        : static_cast<std::uint64_t>(latest);
+  if (duration_nanos > room) return Instant::at(latest);
+  return Instant::at(start + static_cast<std::int64_t>(duration_nanos));
+}
+
+[[nodiscard]] Instant earliest(const Instant& a, const Instant& b) noexcept { return b < a ? b : a; }
 
 [[nodiscard]] bool is_finished(TransferState value) noexcept {
   return value == TransferState::Completed || value == TransferState::Refused ||
@@ -120,9 +146,11 @@ Result<CoordinatorEpoch> Coordinator::boot_fresh() {
 
 void Coordinator::clear_state_locked() {
   topology_present_ = false;
+  topology_ = TopologyEvidence{};
   models_.clear();
   states_.clear();
   slo_contracts_.clear();
+  request_deadlines_.clear();
   route_decisions_.clear();
   transfers_.clear();
   flows_.clear();
@@ -181,28 +209,41 @@ Status Coordinator::validate_restored_state_locked(
   if (state.policy.generation().is_unset()) {
     return Status(StatusCode::MalformedInput, "restored policy document has no generation");
   }
+  // Every boot runs under an epoch and passes the persisted one. An epoch that
+  // was never established, or that has no successor, belongs to no coordinator.
+  if (state.epoch.is_unset() || state.epoch.value() == UINT64_MAX) {
+    return Status(StatusCode::MalformedInput, "restored epoch cannot be advanced");
+  }
   if (state.models.size() > config_.limits.max_model_records) {
     return Status(StatusCode::BoundsExceeded, "restored model registry exceeds its limit");
   }
+  std::unordered_set<std::uint64_t> model_hashes;
   for (const ModelState& entry : state.models) {
     if (!entry.is_valid()) {
       return Status(StatusCode::MalformedInput, "restored model record is invalid");
+    }
+    if (!model_hashes.insert(entry.model_hash).second) {
+      return Status(StatusCode::MalformedInput, "restored model registry repeats a model");
     }
   }
   if (state.states.size() > config_.limits.max_state_records) {
     return Status(StatusCode::BoundsExceeded, "restored state registry exceeds its limit");
   }
+  std::unordered_set<std::uint64_t> state_hashes;
   for (const StateGenerationRecord& entry : state.states) {
     if (!entry.is_valid()) {
       return Status(StatusCode::MalformedInput, "restored state record is invalid");
+    }
+    if (!state_hashes.insert(entry.state_hash).second) {
+      return Status(StatusCode::MalformedInput, "restored state registry repeats a state");
     }
   }
   if (state.topology_present && !state.topology.is_authoritative()) {
     return Status(StatusCode::MalformedInput, "restored topology evidence is invalid");
   }
-  std::vector<RequestId> seen;
+  std::unordered_set<RequestId> seen;
   seen.reserve(state.terminal_requests.size() + state.interrupted_requests.size());
-  const auto inspect = [&seen](const std::vector<RequestRecord>& records) -> Status {
+  const auto inspect = [&seen](const std::vector<RequestRecord>& records, bool terminal) -> Status {
     for (const RequestRecord& record : records) {
       if (record.id.is_nil()) {
         return Status(StatusCode::MalformedInput, "restored request record has no identity");
@@ -211,16 +252,23 @@ Status Coordinator::validate_restored_state_locked(
         return Status(StatusCode::MalformedInput,
                       "restored request record exceeds the attempt ceiling");
       }
-      if (std::find(seen.begin(), seen.end(), record.id) != seen.end()) {
+      if (is_terminal(record.lifecycle) != terminal) {
+        return Status(StatusCode::MalformedInput,
+                      "restored request record is in the wrong part of the document");
+      }
+      if (record.attempt_count > 0 && record.find_attempt(record.current_attempt) == nullptr) {
+        return Status(StatusCode::MalformedInput,
+                      "restored request record names a current attempt it does not hold");
+      }
+      if (!seen.insert(record.id).second) {
         return Status(StatusCode::AlreadyExists, "restored request history repeats an identity");
       }
-      seen.push_back(record.id);
     }
     return Status::success();
   };
-  const Status terminal_status = inspect(state.terminal_requests);
+  const Status terminal_status = inspect(state.terminal_requests, true);
   if (!terminal_status.ok()) return terminal_status;
-  return inspect(state.interrupted_requests);
+  return inspect(state.interrupted_requests, false);
 }
 
 Status Coordinator::restore_state(const PersistedCoordinatorState& state) {
@@ -248,8 +296,11 @@ Status Coordinator::restore_state(const PersistedCoordinatorState& state) {
     topology_ = state.topology;
     topology_present_ = true;
   }
-  for (const RequestRecord& record : state.terminal_requests) {
-    const Status status = ledger_.restore_record(record);
+  // The document lists the newest record first. The ledger evicts what it was
+  // given first, so the oldest has to go in first.
+  for (auto record = state.terminal_requests.rbegin(); record != state.terminal_requests.rend();
+       ++record) {
+    const Status status = ledger_.restore_record(*record);
     if (!status.ok()) return status;
   }
   for (const RequestRecord& record : state.interrupted_requests) {
@@ -596,8 +647,17 @@ Result<StateGeneration> Coordinator::state_generation(std::uint64_t state_hash) 
 }
 
 Result<RequestGeneration> Coordinator::register_request(RequestId request) {
+  return register_request(request, 0);
+}
+
+Result<RequestGeneration> Coordinator::register_request(RequestId request,
+                                                        std::uint64_t deadline_after_nanos) {
   std::lock_guard<std::mutex> guard(mutex_);
-  return ledger_.register_request(request, clock_->now_nanos());
+  const std::int64_t now = clock_->now_nanos();
+  auto generation = ledger_.register_request(request, now);
+  const Instant deadline = instant_after(now, deadline_after_nanos);
+  if (generation.ok() && deadline.is_set()) request_deadlines_[request] = deadline;
+  return generation;
 }
 
 Result<AttemptGeneration> Coordinator::register_attempt(RequestId request, AttemptId attempt,
@@ -609,8 +669,16 @@ Result<AttemptGeneration> Coordinator::register_attempt(RequestId request, Attem
     if (!resolved.ok()) return Result<AttemptGeneration>::failure(resolved.status());
     model_generation = resolved.value();
   }
-  return ledger_.register_attempt(request, attempt, model_hash, model_generation,
-                                  RouteDecisionGeneration(), clock_->now_nanos());
+  const auto before = ledger_.snapshot_request(request);
+  auto generation = ledger_.register_attempt(request, attempt, model_hash, model_generation,
+                                             RouteDecisionGeneration(), clock_->now_nanos());
+  if (generation.ok() && before.has_value() && !before->current_attempt.is_nil()) {
+    // The request is retried under a new attempt. What the displaced one had
+    // open ends with it, exactly as when it is replaced by name.
+    release_request_flows_locked(request);
+    route_decisions_.erase(before->current_attempt);
+  }
+  return generation;
 }
 
 Result<AttemptGeneration> Coordinator::revalidate_request(RequestId request, AttemptId attempt) {
@@ -630,7 +698,10 @@ Status Coordinator::cancel_request(RequestId request, ReasonCode reason) {
                                          : authority_sequence_.next();
   authority_sequence_ = sequence;
   const Status status = ledger_.cancel_request(request, reason, sequence, clock_->now_nanos());
-  if (status.ok()) release_request_flows_locked(request);
+  if (status.ok()) {
+    release_request_flows_locked(request);
+    request_deadlines_.erase(request);
+  }
   return status;
 }
 
@@ -638,7 +709,10 @@ Result<AttemptGeneration> Coordinator::fail_attempt(RequestId request, AttemptId
                                                     ReasonCode reason) {
   std::lock_guard<std::mutex> guard(mutex_);
   auto outcome = ledger_.fail_attempt(request, attempt, reason, clock_->now_nanos());
-  if (outcome.ok()) release_request_flows_locked(request);
+  if (outcome.ok()) {
+    release_request_flows_locked(request);
+    request_deadlines_.erase(request);
+  }
   return outcome;
 }
 
@@ -745,31 +819,32 @@ void Coordinator::retire_defer_records_locked(const TrafficSubject& subject) {
 bool Coordinator::streaming_pressure_locked() const { return streaming_deferrals_ > 0; }
 
 void Coordinator::account_decision_locked(TrafficClass traffic, DecisionOutcome outcome,
-                                          std::uint64_t bytes) {
+                                          ReasonCode reason, std::uint64_t bytes) {
   const std::size_t index = static_cast<std::size_t>(traffic);
   if (index >= kTrafficClassCount) return;
   ClassAccounting& entry = transfer_class_accounting_[index];
   switch (outcome) {
     case DecisionOutcome::Allowed:
       entry.allowed += 1;
-      entry.bytes_allowed += bytes;
+      entry.bytes_allowed = add_saturating(entry.bytes_allowed, bytes);
       break;
     case DecisionOutcome::Degraded:
       entry.degraded += 1;
-      entry.bytes_allowed += bytes;
+      entry.bytes_allowed = add_saturating(entry.bytes_allowed, bytes);
       break;
     case DecisionOutcome::Deferred:
       entry.deferred += 1;
-      entry.bytes_deferred += bytes;
+      entry.bytes_deferred = add_saturating(entry.bytes_deferred, bytes);
       break;
     case DecisionOutcome::Rejected:
       entry.rejected += 1;
-      entry.bytes_rejected += bytes;
+      entry.bytes_rejected = add_saturating(entry.bytes_rejected, bytes);
       break;
     case DecisionOutcome::Unknown:
     case DecisionOutcome::Count:
       break;
   }
+  if (reason == ReasonCode::AdmittedStarvationGuard) entry.starvation_admissions += 1;
 }
 
 Decision Coordinator::reject_locked(const TrafficRequest& request, const TrafficSubject& subject,
@@ -787,7 +862,7 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
   const std::int64_t now = clock_->now_nanos();
   const TrafficSubject subject = request.subject.value_or(TrafficSubject{});
   ExplanationLog log;
-  log.add(ExplanationRule::AuthorityBinding, epoch_.value(),
+  log.add(ExplanationRule::AuthorityBinding, static_cast<std::int64_t>(epoch_.value()),
           static_cast<std::int64_t>(policy_.generation().value()));
 
   auto build = [&](DecisionOutcome outcome, ReasonCode reason, TrafficClass traffic) -> Decision {
@@ -808,7 +883,7 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
       (void)ledger_.record_decision(subject.request, subject.attempt, traffic, outcome, reason,
                                     request.payload_bytes);
     } else {
-      account_decision_locked(traffic, outcome, request.payload_bytes);
+      account_decision_locked(traffic, outcome, reason, request.payload_bytes);
     }
     return decision;
   };
@@ -841,6 +916,9 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
   const AttemptRecord* attempt = nullptr;
   ReasonCode degrade_reason = ReasonCode::Unknown;
   bool degraded = false;
+  // These two decide the treatment, whatever a later rule reports as reason.
+  bool conservative = false;
+  bool missing_deadline = false;
 
   if (subject.kind == SubjectKind::Serving) {
     serving = true;
@@ -878,6 +956,15 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
       return build(DecisionOutcome::Rejected, ReasonCode::RejectedStaleAttempt,
                    request.declared_class);
     }
+    // A serving subject always states its generation; it is a claim to check,
+    // not a label.
+    if (subject.request_generation != record.generation) {
+      log.add(ExplanationRule::RequestLookup,
+              static_cast<std::int64_t>(subject.request_generation.value()),
+              static_cast<std::int64_t>(record.generation.value()));
+      return build(DecisionOutcome::Rejected, ReasonCode::RejectedStaleRequestGeneration,
+                   request.declared_class);
+    }
     if (request.binding.request_generation.has_value() &&
         *request.binding.request_generation != record.generation) {
       log.add(ExplanationRule::RequestLookup,
@@ -903,9 +990,9 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
       return build(DecisionOutcome::Rejected, ReasonCode::RejectedTransferAlreadyTerminal,
                    transfer.declared_class);
     }
-    if (!transfer.request.is_nil() && ledger_.is_cancelled(transfer.request)) {
-      return build(DecisionOutcome::Rejected, ReasonCode::RejectedRequestCancelled,
-                   transfer.declared_class);
+    const ReasonCode owner_refusal = owner_refusal_locked(transfer);
+    if (owner_refusal != ReasonCode::Unknown) {
+      return build(DecisionOutcome::Rejected, owner_refusal, transfer.declared_class);
     }
     if (transfer.model_hash != 0) {
       auto model = require_model_generation_locked(transfer.model_hash);
@@ -971,6 +1058,7 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
       effective = TrafficClass::Unknown;
       degraded = true;
       degrade_reason = ReasonCode::AdmittedConservative;
+      conservative = true;
     } else {
       if (request.declared_stage != ServingStage::Unknown && request.declared_stage != stage) {
         degraded = true;
@@ -994,6 +1082,7 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
         }
         degraded = true;
         degrade_reason = ReasonCode::AdmittedConservative;
+        conservative = true;
       }
     }
   } else {
@@ -1005,6 +1094,7 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
       }
       degraded = true;
       degrade_reason = ReasonCode::AdmittedConservative;
+      conservative = true;
     } else if (effective != transfer.declared_class) {
       log.add(ExplanationRule::ClassClassification, static_cast<std::int64_t>(effective),
               static_cast<std::int64_t>(transfer.declared_class));
@@ -1030,8 +1120,10 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
     }
     if (evidence != EvidenceState::Current) {
       bool grace = false;
-      if (policy_.stale_evidence_grace_nanos() > 0 && topology_present_ &&
-          now > topology_.observed_at_nanos) {
+      // The grace is for evidence this incarnation observed. Restored evidence
+      // carries the clock of another process and has to be re-established.
+      if (evidence == EvidenceState::Stale && policy_.stale_evidence_grace_nanos() > 0 &&
+          topology_present_ && now > topology_.observed_at_nanos) {
         grace = static_cast<std::uint64_t>(now - topology_.observed_at_nanos) <=
                 policy_.stale_evidence_grace_nanos();
       }
@@ -1130,10 +1222,21 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
                                       : request.deadline_after_nanos;
     deadline = Instant::from_now(now, static_cast<std::int64_t>(bounded));
   }
-  if (!deadline.is_set() && slo.has_value() && slo->tail_latency_budget_nanos > 0 &&
-      record.registered_at_nanos > 0) {
-    deadline = Instant::at(record.registered_at_nanos +
-                           static_cast<std::int64_t>(slo->tail_latency_budget_nanos));
+  // What was stated when the request or the transfer was registered still
+  // holds: a later claim can only be earlier, never extend it.
+  const RequestId owner_id = serving ? subject.request : transfer.request;
+  const auto stated = request_deadlines_.find(owner_id);
+  if (stated != request_deadlines_.end()) deadline = earliest(deadline, stated->second);
+  if (has_transfer) {
+    deadline = earliest(deadline, transfer.deadline);
+    if (!owner_id.is_nil()) {
+      const auto owner = ledger_.snapshot_request(owner_id);
+      if (owner.has_value()) record.registered_at_nanos = owner->registered_at_nanos;
+    }
+  }
+  if (!deadline.is_set() && slo.has_value() && record.registered_at_nanos > 0) {
+    deadline = earliest(instant_after(record.registered_at_nanos, slo->tail_latency_budget_nanos),
+                        instant_after(record.registered_at_nanos, slo->registration_deadline_nanos));
   }
   if (deadline.is_set() && deadline.expired_at(now)) {
     log.add(ExplanationRule::Deadline, deadline.nanos(), now);
@@ -1141,10 +1244,15 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
   }
   if (rule.requires_deadline && !deadline.is_set()) {
     log.add(ExplanationRule::Deadline, 0, 1);
+    missing_deadline = true;
     degraded = true;
     degrade_reason = ReasonCode::DegradedMissingSloContract;
   }
 
+  // A transfer moves what it registered, whatever this request repeats, and one
+  // that already holds its flow is counted.
+  std::uint64_t pending_bytes = request.payload_bytes;
+  if (has_transfer) pending_bytes = transfer.flow.is_nil() ? transfer.payload_bytes : 0;
   ReasonCode defer_reason = ReasonCode::Unknown;
   if (rule.yields_to_latency) {
     if (evidence == EvidenceState::Current && topology_present_ &&
@@ -1152,10 +1260,8 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
       defer_reason = ReasonCode::DeferredCongestion;
     } else if (streaming_pressure_locked()) {
       defer_reason = ReasonCode::DeferredBulkYield;
-    } else if (policy_.bulk_in_flight_cap_bytes() > 0 &&
-               request.payload_bytes > 0 &&
-               bulk_in_flight_bytes_ + request.payload_bytes >
-                   policy_.bulk_in_flight_cap_bytes()) {
+    } else if (policy_.bulk_in_flight_cap_bytes() > 0 && pending_bytes > 0 &&
+               exceeds(bulk_in_flight_bytes_, pending_bytes, policy_.bulk_in_flight_cap_bytes())) {
       defer_reason = ReasonCode::DeferredBulkCapacity;
     }
   } else if (evidence == EvidenceState::Current && topology_present_ &&
@@ -1214,7 +1320,7 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
   treatment.max_burst_bytes = rule.max_burst_bytes;
   treatment.rate_limit_bytes_per_sec = rule.rate_limit_bytes_per_sec;
   if (has_transfer) treatment.integrity = max_integrity(rule.integrity, transfer.required_integrity);
-  if (degraded && degrade_reason == ReasonCode::DegradedMissingSloContract) {
+  if (missing_deadline) {
     treatment.pacing = PacingClass::BestEffort;
     treatment.reserved_weight = 0;
   }
@@ -1228,10 +1334,11 @@ Decision Coordinator::evaluate_locked(const TrafficRequest& request) {
     }
     log.add(ExplanationRule::PolicyRule, static_cast<std::int64_t>(PriorityHint::Background), 1);
   }
-  if (degraded && degrade_reason == ReasonCode::AdmittedConservative) {
+  if (conservative) {
     treatment.pacing = PacingClass::BestEffort;
     treatment.reserved_weight = 0;
     treatment.isolation = IsolationDomain::Background;
+    degrade_reason = ReasonCode::AdmittedConservative;
   }
 
   const DecisionOutcome outcome = admitted_by_guard
@@ -1251,6 +1358,20 @@ Decision Coordinator::evaluate(const TrafficRequest& request) {
   return evaluate_locked(request);
 }
 
+ReasonCode Coordinator::owner_refusal_locked(const TransferRecord& transfer) const {
+  if (transfer.request.is_nil()) return ReasonCode::Unknown;
+  const auto owner = ledger_.snapshot_request(transfer.request);
+  if (!owner.has_value()) return ReasonCode::Unknown;
+  if (owner->lifecycle == RequestLifecycle::Cancelled) return ReasonCode::RejectedRequestCancelled;
+  if (is_terminal(owner->lifecycle)) return ReasonCode::RejectedRequestTerminal;
+  if (owner->requires_revalidation) return ReasonCode::RejectedRevalidationRequired;
+  if (!transfer.attempt.is_nil() && !owner->is_current_attempt(transfer.attempt)) {
+    return owner->find_attempt(transfer.attempt) == nullptr ? ReasonCode::RejectedUnknownAttempt
+                                                            : ReasonCode::RejectedStaleAttempt;
+  }
+  return ReasonCode::Unknown;
+}
+
 Status Coordinator::validate_decision_locked(const Decision& decision) const {
   const AuthorityVerdict verdict =
       validate_authority(decision.authority, epoch_, incarnation_, policy_.generation());
@@ -1268,6 +1389,9 @@ Status Coordinator::validate_decision_locked(const Decision& decision) const {
     case AuthorityVerdict::Unknown:
     case AuthorityVerdict::Count:
       return Status(StatusCode::StaleAuthority, "decision authority could not be established");
+  }
+  if (decision.authority.sequence > authority_sequence_) {
+    return Status(StatusCode::StaleAuthority, "decision carries a sequence that was never issued");
   }
   if (!decision.permits_traffic()) {
     return Status(StatusCode::Refused, "decision does not permit traffic");
@@ -1300,6 +1424,9 @@ Status Coordinator::validate_decision_locked(const Decision& decision) const {
         transfer->second.state == TransferState::Abandoned) {
       return Status(StatusCode::Conflict, "transfer is terminal");
     }
+    if (owner_refusal_locked(transfer->second) != ReasonCode::Unknown) {
+      return Status(StatusCode::StaleAuthority, "the request that owns the transfer lost its authority");
+    }
     if (transfer->second.model_hash != 0) {
       auto model = require_model_generation_locked(transfer->second.model_hash);
       if (!model.ok()) return model.status();
@@ -1328,10 +1455,21 @@ Result<FlowId> Coordinator::open_flow_locked(const Decision& decision, std::uint
   if (declared_bytes > config_.limits.max_single_payload_bytes) {
     return Result<FlowId>::failure(StatusCode::BoundsExceeded, "declared flow size is too large");
   }
+  if (decision.subject.kind == SubjectKind::Transfer) {
+    const auto transfer = transfers_.find(decision.subject.transfer);
+    if (transfer != transfers_.end()) {
+      if (!transfer->second.flow.is_nil()) return Result<FlowId>::success(transfer->second.flow);
+      // The flow carries what the transfer registered, and counts as that.
+      declared_bytes = std::max(declared_bytes, transfer->second.payload_bytes);
+    }
+  }
+  if (flows_.size() >= ledger_.limits().max_active_flows_total) {
+    return Result<FlowId>::failure(StatusCode::CapacityExhausted, "global active flow limit reached");
+  }
   const TrafficClass traffic = decision.treatment.traffic_class;
   const bool bulk = policy_.rule(traffic).yields_to_latency;
   if (bulk && policy_.bulk_in_flight_cap_bytes() > 0 &&
-      bulk_in_flight_bytes_ + declared_bytes > policy_.bulk_in_flight_cap_bytes()) {
+      exceeds(bulk_in_flight_bytes_, declared_bytes, policy_.bulk_in_flight_cap_bytes())) {
     return Result<FlowId>::failure(StatusCode::CapacityExhausted,
                                    "bulk in-flight capacity is exhausted");
   }
@@ -1350,9 +1488,6 @@ Result<FlowId> Coordinator::open_flow_locked(const Decision& decision, std::uint
     auto transfer = transfers_.find(decision.subject.transfer);
     if (transfer == transfers_.end()) {
       return Result<FlowId>::failure(StatusCode::NotFound, "transfer no longer exists");
-    }
-    if (!transfer->second.flow.is_nil()) {
-      return Result<FlowId>::success(transfer->second.flow);
     }
     next_flow_sequence_ += 1;
     flow.transfer = decision.subject.transfer;
@@ -1435,8 +1570,10 @@ void Coordinator::release_request_flows_locked(RequestId request) {
     auto transfer = transfers_.find(entry->second);
     if (transfer == transfers_.end()) continue;
     if (!transfer->second.flow.is_nil()) victims.push_back(transfer->second.flow);
-    finish_transfer_locked(transfer->second, TransferState::Abandoned,
-                           ReasonCode::RejectedRequestTerminal);
+    if (finish_transfer_locked(transfer->second, TransferState::Abandoned,
+                               ReasonCode::RejectedRequestTerminal)) {
+      transfers_refused_ += 1;
+    }
   }
   for (const FlowId& id : victims) {
     const auto found = flows_.find(id);
@@ -1459,11 +1596,11 @@ void Coordinator::release_transfer_flows_locked(StateTransferId transfer) {
   }
 }
 
-void Coordinator::finish_transfer_locked(TransferRecord& record, TransferState state,
+bool Coordinator::finish_transfer_locked(TransferRecord& record, TransferState state,
                                          ReasonCode reason) {
   // The first terminal state is final: a later refusal or abandonment never
   // rewrites how a transfer ended.
-  if (is_finished(record.state)) return;
+  if (is_finished(record.state)) return false;
   record.state = state;
   record.terminal_reason = reason;
   finished_transfers_.push_back(record.id);
@@ -1471,6 +1608,7 @@ void Coordinator::finish_transfer_locked(TransferRecord& record, TransferState s
   subject.kind = SubjectKind::Transfer;
   subject.transfer = record.id;
   retire_defer_records_locked(subject);
+  return true;
 }
 
 void Coordinator::release_finished_transfers_locked() {
@@ -1510,8 +1648,11 @@ Status Coordinator::record_flow_bytes(FlowId flow, std::uint64_t bytes, bool inb
   if (!checked_add(found->second.observed_bytes, bytes, updated)) {
     return Status(StatusCode::BoundsExceeded, "flow accounting overflow");
   }
+  if (!found->second.request.is_nil()) {
+    const Status recorded = ledger_.record_flow_bytes(flow, bytes, inbound);
+    if (!recorded.ok()) return recorded;
+  }
   found->second.observed_bytes = updated;
-  if (!found->second.request.is_nil()) return ledger_.record_flow_bytes(flow, bytes, inbound);
   return Status::success();
 }
 
@@ -1557,6 +1698,20 @@ Result<StateTransferId> Coordinator::register_transfer(const TransferRegistratio
     if (owner.has_value() && is_terminal(owner->lifecycle)) {
       return Result<StateTransferId>::failure(StatusCode::Conflict,
                                               "owner request has already finished");
+    }
+    if (owner.has_value() && owner->requires_revalidation) {
+      return Result<StateTransferId>::failure(StatusCode::RevalidationRequired,
+                                              "owner request requires revalidation");
+    }
+    // Attempt identity is the retry fence for transfers as well: an attempt
+    // that was replaced cannot start new ones on behalf of the request.
+    if (owner.has_value() && !registration.attempt.is_nil() &&
+        !owner->is_current_attempt(registration.attempt)) {
+      return owner->find_attempt(registration.attempt) == nullptr
+                 ? Result<StateTransferId>::failure(StatusCode::NotFound,
+                                                    "unknown attempt for the owner request")
+                 : Result<StateTransferId>::failure(StatusCode::StaleGeneration,
+                                                    "attempt is no longer current");
     }
   }
   TransferRecord record;
@@ -1606,11 +1761,11 @@ Result<TransferAuthorization> Coordinator::authorize_transfer(const TrafficReque
       return Result<TransferAuthorization>::success(authorization);
     }
     auto transfer = transfers_.find(subject.transfer);
-    if (transfer != transfers_.end()) {
-      finish_transfer_locked(transfer->second, TransferState::Refused, decision.reason);
+    if (transfer != transfers_.end() &&
+        finish_transfer_locked(transfer->second, TransferState::Refused, decision.reason)) {
       release_transfer_flows_locked(subject.transfer);
+      transfers_refused_ += 1;
     }
-    transfers_refused_ += 1;
     return Result<TransferAuthorization>::success(authorization);
   }
   auto transfer = transfers_.find(subject.transfer);
@@ -1619,17 +1774,24 @@ Result<TransferAuthorization> Coordinator::authorize_transfer(const TrafficReque
   }
   auto flow = open_flow_locked(decision, transfer->second.payload_bytes, now);
   if (!flow.ok()) {
-    finish_transfer_locked(transfer->second, TransferState::Refused,
-                           ReasonCode::RejectedFlowLimit);
-    transfers_refused_ += 1;
+    if (finish_transfer_locked(transfer->second, TransferState::Refused,
+                               ReasonCode::RejectedFlowLimit)) {
+      transfers_refused_ += 1;
+    }
     authorization.authorized = false;
     authorization.reason = ReasonCode::RejectedFlowLimit;
     return Result<TransferAuthorization>::success(authorization);
   }
   authorization.flow = flow.value();
-  transfer->second.state = TransferState::Authorized;
   transfer->second.flow = flow.value();
-  transfers_started_ += 1;
+  // The integrity that was granted is the integrity that has to be shown when
+  // the transfer completes, also where the policy asks for more than the
+  // registration did.
+  transfer->second.required_integrity = authorization.integrity;
+  if (transfer->second.state == TransferState::Registered) {
+    transfer->second.state = TransferState::Authorized;
+    transfers_started_ += 1;
+  }
   return Result<TransferAuthorization>::success(authorization);
 }
 
@@ -1659,6 +1821,23 @@ Status Coordinator::complete_transfer(StateTransferId transfer_id, std::uint64_t
   TransferRecord& record = transfer->second;
   if (record.state != TransferState::Authorized && record.state != TransferState::InProgress) {
     return Status(StatusCode::Conflict, "transfer is not in an authorized state");
+  }
+  // The transfer may only touch the model and state generation it was bound to.
+  // One that advanced while the bytes were moving is not completed under it.
+  const auto model = record.model_hash != 0 ? require_model_generation_locked(record.model_hash)
+                                            : Result<ModelGeneration>(record.model_generation);
+  const auto state = require_state_generation_locked(record.state_hash);
+  const bool model_current = model.ok() && model.value() == record.model_generation;
+  const bool state_current = state.ok() && state.value() == record.state_generation;
+  if (!model_current || !state_current) {
+    finish_transfer_locked(record, TransferState::Refused,
+                           model_current ? ReasonCode::RejectedStaleStateGeneration
+                                         : ReasonCode::RejectedStaleModelGeneration);
+    release_transfer_flows_locked(transfer_id);
+    transfers_refused_ += 1;
+    return Status(StatusCode::StaleGeneration,
+                  model_current ? "state generation advanced during the transfer"
+                                : "model generation advanced during the transfer");
   }
   if (record.required_integrity == IntegrityClass::ChecksumAndVerify &&
       verified_bytes != record.payload_bytes) {
@@ -1691,9 +1870,10 @@ Status Coordinator::abandon_transfer(StateTransferId transfer_id, ReasonCode rea
   if (transfer->second.state == TransferState::Completed) {
     return Status(StatusCode::Conflict, "transfer already completed");
   }
-  finish_transfer_locked(transfer->second, TransferState::Abandoned, reason);
-  release_transfer_flows_locked(transfer_id);
-  transfers_refused_ += 1;
+  if (finish_transfer_locked(transfer->second, TransferState::Abandoned, reason)) {
+    release_transfer_flows_locked(transfer_id);
+    transfers_refused_ += 1;
+  }
   return Status::success();
 }
 
@@ -1705,6 +1885,7 @@ Result<PublishOutcome> Coordinator::publish_completion(const CompletionPublicati
   PublishOutcome value = outcome.value();
   if (value.disposition == PublishOutcome::Disposition::Committed) {
     release_request_flows_locked(publication.request);
+    request_deadlines_.erase(publication.request);
     completions_[publication.request] = value;
     completion_order_.push_back(publication.request);
     while (completion_order_.size() > config_.max_retained_completion_records) {

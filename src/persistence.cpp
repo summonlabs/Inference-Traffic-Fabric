@@ -3,6 +3,7 @@
 
 #include "itf/persistence.hpp"
 
+#include <cerrno>
 #include <atomic>
 #include <string>
 #include <utility>
@@ -107,12 +108,19 @@ class FileHandle {
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle.handle_ == INVALID_HANDLE_VALUE) {
       handle.handle_ = nullptr;
-      return Result<FileHandle>::failure(StatusCode::NotFound, "cannot open file for reading");
+      const DWORD error = GetLastError();
+      // Only a file that is not there is absent. One that is locked or may not
+      // be read exists, and nothing may be started in its place.
+      return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND
+                 ? Result<FileHandle>::failure(StatusCode::NotFound, "file does not exist")
+                 : Result<FileHandle>::failure(StatusCode::IoError, "cannot open file for reading");
     }
 #else
     handle.fd_ = ::open(path.c_str(), O_RDONLY);
     if (handle.fd_ < 0) {
-      return Result<FileHandle>::failure(StatusCode::NotFound, "cannot open file for reading");
+      return errno == ENOENT || errno == ENOTDIR
+                 ? Result<FileHandle>::failure(StatusCode::NotFound, "file does not exist")
+                 : Result<FileHandle>::failure(StatusCode::IoError, "cannot open file for reading");
     }
 #endif
     return Result<FileHandle>::success(std::move(handle));
@@ -334,6 +342,10 @@ Result<PersistedCoordinatorState> PersistedCoordinatorState::decode_from(Reader&
   for (std::uint32_t index = 0; index < interrupted_count; ++index) {
     auto entry = decode_request_record(reader);
     if (!entry.ok()) return Result<PersistedCoordinatorState>::failure(entry.status());
+    if (is_terminal(entry.value().lifecycle)) {
+      return Result<PersistedCoordinatorState>::failure(
+          StatusCode::MalformedInput, "live requests contain a terminal record");
+    }
     state.interrupted_requests.push_back(std::move(entry).value());
   }
   if (!reader.ok()) {
@@ -378,7 +390,7 @@ SnapshotStore::SnapshotStore(std::string path, std::size_t max_payload_bytes)
     : path_(std::move(path)), max_payload_bytes_(max_payload_bytes) {}
 
 bool SnapshotStore::exists() const {
-  return FileHandle::open_existing(path_).ok();
+  return FileHandle::open_existing(path_).code() != StatusCode::NotFound;
 }
 
 Status SnapshotStore::save(const PersistedCoordinatorState& state) {
@@ -408,7 +420,7 @@ Status SnapshotStore::save_raw(ByteSpan payload) {
 
   const std::string temporary = path_ + ".tmp." + std::to_string(current_process_id()) + "." +
                                 std::to_string(next_temporary_serial());
-  {
+  const auto write_temporary = [&]() -> Status {
     auto handle = FileHandle::create_truncate(temporary);
     if (!handle.ok()) return handle.status();
     FileHandle file = std::move(handle).value();
@@ -416,8 +428,12 @@ Status SnapshotStore::save_raw(ByteSpan payload) {
     if (!header_written.ok()) return header_written;
     const Status payload_written = file.write_all(payload);
     if (!payload_written.ok()) return payload_written;
-    const Status flushed = file.sync();
-    if (!flushed.ok()) return flushed;
+    return file.sync();
+  };
+  const Status written = write_temporary();
+  if (!written.ok()) {
+    (void)std::remove(temporary.c_str());
+    return written;
   }
   const Status replaced = atomic_replace_file(temporary, path_);
   if (!replaced.ok()) {
@@ -505,6 +521,14 @@ Status atomic_replace_file(const std::string& source, const std::string& target)
   if (::rename(source.c_str(), target.c_str()) != 0) {
     return Status(StatusCode::IoError, "atomic replace failed");
   }
+  // The new name is durable only once the directory that holds it is.
+  const std::size_t slash = target.find_last_of('/');
+  const std::string directory = slash == std::string::npos ? "." : target.substr(0, slash + 1);
+  const int fd = ::open(directory.c_str(), O_RDONLY);
+  if (fd < 0) return Status(StatusCode::IoError, "cannot open the directory of the snapshot");
+  const int synced = ::fsync(fd);
+  (void)::close(fd);
+  if (synced != 0) return Status(StatusCode::IoError, "cannot flush the directory of the snapshot");
   return Status::success();
 #endif
 }

@@ -3,6 +3,8 @@
 
 #include "service.hpp"
 
+#include "itf/net.hpp"
+
 #include <csignal>
 #include <cstdio>
 #include <string>
@@ -37,6 +39,12 @@ Result<T> decode_body(ByteSpan payload, Decoder decoder) {
   return value;
 }
 
+Result<std::vector<std::uint8_t>> absolute_deadline_refused() {
+  return Result<std::vector<std::uint8_t>>::failure(
+      StatusCode::MalformedInput,
+      "an absolute deadline belongs to the clock of its sender; deadlines travel as durations");
+}
+
 std::atomic<bool> g_interrupted{false};
 
 void handle_interrupt(int) { g_interrupted.store(true); }
@@ -52,6 +60,11 @@ CoordinatorService::CoordinatorService(ServiceConfig config, Clock* clock)
 CoordinatorService::~CoordinatorService() { stop(); }
 
 Status CoordinatorService::start() {
+  if (config_.loopback_only && !net::is_loopback_address(config_.server.bind_host)) {
+    return Status(StatusCode::InvalidArgument,
+                  "this service is limited to loopback addresses and cannot bind " +
+                      config_.server.bind_host);
+  }
   if (config_.persist && !config_.snapshot_path.empty()) {
     SnapshotStore store(config_.snapshot_path);
     auto loaded = store.load();
@@ -170,7 +183,8 @@ Result<std::vector<std::uint8_t>> CoordinatorService::handle(Context& context,
       auto body = decode_body<wire::RegisterRequestMessage>(
           payload, [](Reader& reader) { return wire::RegisterRequestMessage::decode(reader); });
       if (!body.ok()) return Result<std::vector<std::uint8_t>>::failure(body.status());
-      auto generation = coordinator_->register_request(body.value().request);
+      auto generation = coordinator_->register_request(body.value().request,
+                                                       body.value().deadline_after_nanos);
       if (!generation.ok()) {
         return Result<std::vector<std::uint8_t>>::failure(generation.status());
       }
@@ -260,6 +274,7 @@ Result<std::vector<std::uint8_t>> CoordinatorService::handle(Context& context,
       auto body = decode_body<wire::EvaluateTrafficMessage>(
           payload, [](Reader& reader) { return wire::EvaluateTrafficMessage::decode(reader); });
       if (!body.ok()) return Result<std::vector<std::uint8_t>>::failure(body.status());
+      if (body.value().request.deadline.is_set()) return absolute_deadline_refused();
       wire::DecisionResponseMessage response;
       response.decision = coordinator_->evaluate(body.value().request);
       (void)context;
@@ -283,7 +298,13 @@ Result<std::vector<std::uint8_t>> CoordinatorService::handle(Context& context,
       auto body = decode_body<wire::RegisterTransferMessage>(
           payload, [](Reader& reader) { return wire::RegisterTransferMessage::decode(reader); });
       if (!body.ok()) return Result<std::vector<std::uint8_t>>::failure(body.status());
-      auto registered = coordinator_->register_transfer(body.value().registration);
+      // On the wire the deadline of a transfer is the time that remains.
+      TransferRegistration& registration = body.value().registration;
+      if (registration.deadline.is_set()) {
+        registration.deadline =
+            Instant::from_now(clock_->now_nanos(), registration.deadline.nanos());
+      }
+      auto registered = coordinator_->register_transfer(registration);
       if (!registered.ok()) {
         return Result<std::vector<std::uint8_t>>::failure(registered.status());
       }
@@ -305,6 +326,7 @@ Result<std::vector<std::uint8_t>> CoordinatorService::handle(Context& context,
       auto body = decode_body<wire::AuthorizeTransferMessage>(
           payload, [](Reader& reader) { return wire::AuthorizeTransferMessage::decode(reader); });
       if (!body.ok()) return Result<std::vector<std::uint8_t>>::failure(body.status());
+      if (body.value().request.deadline.is_set()) return absolute_deadline_refused();
       auto authorization = coordinator_->authorize_transfer(body.value().request);
       if (!authorization.ok()) {
         return Result<std::vector<std::uint8_t>>::failure(authorization.status());

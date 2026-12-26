@@ -178,6 +178,9 @@ class Coordinator {
   [[nodiscard]] Result<StateGeneration> state_generation(std::uint64_t state_hash) const;
 
   Result<RequestGeneration> register_request(RequestId request);
+  /// As above, with the deadline the caller stated for the whole request, as a
+  /// duration from now. Zero means that it stated none.
+  Result<RequestGeneration> register_request(RequestId request, std::uint64_t deadline_after_nanos);
   Result<AttemptGeneration> register_attempt(RequestId request, AttemptId attempt,
                                              std::uint64_t model_hash);
   Result<AttemptGeneration> revalidate_request(RequestId request, AttemptId attempt);
@@ -252,7 +255,8 @@ class Coordinator {
                                   std::int64_t now);
   Decision reject_locked(const TrafficRequest& request, const TrafficSubject& subject,
                          ReasonCode reason);
-  void account_decision_locked(TrafficClass traffic, DecisionOutcome outcome, std::uint64_t bytes);
+  void account_decision_locked(TrafficClass traffic, DecisionOutcome outcome, ReasonCode reason,
+                               std::uint64_t bytes);
   void clear_state_locked();
   [[nodiscard]] std::uint32_t accounting_unlocked_active_flows(
       const AccountingSnapshot& ledger_snapshot) const noexcept;
@@ -263,8 +267,12 @@ class Coordinator {
   void clear_defer_locked(const TrafficSubject& subject, TrafficClass traffic);
   void release_request_flows_locked(RequestId request);
   void release_transfer_flows_locked(StateTransferId transfer);
-  /// Moves a transfer to a terminal state. The first terminal state is final.
-  void finish_transfer_locked(TransferRecord& record, TransferState state, ReasonCode reason);
+  /// Moves a transfer to a terminal state. The first terminal state is final:
+  /// false means that the transfer had already ended.
+  bool finish_transfer_locked(TransferRecord& record, TransferState state, ReasonCode reason);
+  /// Why the request that owns a transfer no longer lends it authority, or
+  /// ReasonCode::Unknown while it does.
+  [[nodiscard]] ReasonCode owner_refusal_locked(const TransferRecord& transfer) const;
   void release_finished_transfers_locked();
   void release_finished_slo_contracts_locked();
   void release_finished_route_decisions_locked();
@@ -292,6 +300,8 @@ class Coordinator {
   std::unordered_map<std::uint64_t, ModelState> models_;
   std::unordered_map<std::uint64_t, StateGenerationRecord> states_;
   std::unordered_map<RequestId, SloContract> slo_contracts_;
+  /// Deadlines stated at registration, for requests that are in progress.
+  std::unordered_map<RequestId, Instant> request_deadlines_;
   std::unordered_map<AttemptId, RouteDecision> route_decisions_;
   std::unordered_map<StateTransferId, TransferRecord> transfers_;
   std::unordered_map<FlowId, FlowRecord> flows_;

@@ -24,6 +24,21 @@ Id128<Tag> random_id() {
   return Id128<Tag>(high, low);
 }
 
+/// An absolute instant means nothing outside this process, so a deadline leaves
+/// it as the time that remains. One that has passed leaves the shortest there is.
+std::uint64_t remaining_nanos(const Instant& deadline) {
+  const std::int64_t remaining = deadline.remaining_at(steady_clock_singleton().now_nanos());
+  return remaining > 0 ? static_cast<std::uint64_t>(remaining) : 1U;
+}
+
+TrafficRequest for_the_wire(TrafficRequest request) {
+  if (request.deadline.is_set() && request.deadline_after_nanos == 0) {
+    request.deadline_after_nanos = remaining_nanos(request.deadline);
+    request.deadline = Instant();
+  }
+  return request;
+}
+
 }  // namespace
 
 Client::~Client() { close(); }
@@ -138,32 +153,47 @@ Status Client::send_frame(wire::MessageType type, ByteSpan payload) {
   return send_frame_raw(type, payload, send_sequence_, 0);
 }
 
-Result<std::vector<std::uint8_t>> Client::receive_frame(wire::MessageType expected_type) {
-  if (!stream_.valid()) return Result<std::vector<std::uint8_t>>::failure(StatusCode::Closed, "client is not connected");
+Status Client::read_frame(wire::FrameHeader& frame, std::vector<std::uint8_t>& payload) {
+  if (!stream_.valid()) return Status(StatusCode::Closed, "client is not connected");
   std::vector<std::uint8_t> header(wire::kHeaderBytes, 0);
   const Status read_header =
       stream_.read_exact(MutableByteSpan(header.data(), header.size()), io_timeout_nanos_);
-  if (!read_header.ok()) return Result<std::vector<std::uint8_t>>::failure(read_header);
+  if (!read_header.ok()) {
+    if (read_header.code() != StatusCode::NotFound) stream_.close();
+    return read_header;
+  }
   const auto decoded = wire::decode_header(ByteSpan(header.data(), header.size()),
                                            max_frame_payload_);
-  if (!decoded.ok()) return Result<std::vector<std::uint8_t>>::failure(decoded.status());
-  const wire::FrameHeader frame = decoded.value();
-  std::vector<std::uint8_t> payload(frame.payload_length, 0);
+  if (!decoded.ok()) {
+    stream_.close();
+    return decoded.status();
+  }
+  frame = decoded.value();
+  payload.assign(frame.payload_length, 0);
   if (!payload.empty()) {
     const Status read_payload = stream_.read_exact(
         MutableByteSpan(payload.data(), payload.size()), io_timeout_nanos_);
-    if (!read_payload.ok()) return Result<std::vector<std::uint8_t>>::failure(read_payload);
+    if (!read_payload.ok()) {
+      stream_.close();
+      return read_payload.code() == StatusCode::NotFound
+                 ? Status(StatusCode::IoError, "read wait elapsed inside a message")
+                 : read_payload;
+    }
   }
   if (Crc32c::compute(ByteSpan(payload.data(), payload.size())) != frame.payload_crc32c) {
-    return Result<std::vector<std::uint8_t>>::failure(StatusCode::IntegrityMismatch,
-                                                      "frame payload checksum mismatch");
+    return Status(StatusCode::IntegrityMismatch, "frame payload checksum mismatch");
   }
   if (frame.sequence <= last_received_sequence_) {
-    return Result<std::vector<std::uint8_t>>::failure(
-        StatusCode::ReplayRejected, "server frame sequence is not strictly increasing");
+    return Status(StatusCode::ReplayRejected, "server frame sequence is not strictly increasing");
   }
   last_received_sequence_ = frame.sequence;
   frames_received_ += 1;
+  return Status::success();
+}
+
+Result<std::vector<std::uint8_t>> Client::open_reply(const wire::FrameHeader& frame,
+                                                     std::vector<std::uint8_t> payload,
+                                                     wire::MessageType expected_type) {
   if (frame.type == wire::MessageType::ErrorResponse) {
     Reader reader(ByteSpan(payload.data(), payload.size()));
     auto error = wire::ErrorResponse::decode(reader);
@@ -178,6 +208,14 @@ Result<std::vector<std::uint8_t>> Client::receive_frame(wire::MessageType expect
   return Result<std::vector<std::uint8_t>>::success(std::move(payload));
 }
 
+Result<std::vector<std::uint8_t>> Client::receive_frame(wire::MessageType expected_type) {
+  wire::FrameHeader frame;
+  std::vector<std::uint8_t> payload;
+  const Status received = read_frame(frame, payload);
+  if (!received.ok()) return Result<std::vector<std::uint8_t>>::failure(received);
+  return open_reply(frame, std::move(payload), expected_type);
+}
+
 Result<std::vector<std::uint8_t>> Client::exchange(wire::MessageType type, ByteSpan payload) {
   const wire::MessageType expected = wire::response_type_for(type);
   if (expected == wire::MessageType::Invalid) {
@@ -186,7 +224,20 @@ Result<std::vector<std::uint8_t>> Client::exchange(wire::MessageType type, ByteS
   }
   const Status sent = send_frame(type, payload);
   if (!sent.ok()) return Result<std::vector<std::uint8_t>>::failure(sent);
-  return receive_frame(expected);
+  const std::uint64_t asked = send_sequence_;
+  for (;;) {
+    wire::FrameHeader frame;
+    std::vector<std::uint8_t> body;
+    const Status received = read_frame(frame, body);
+    if (!received.ok()) return Result<std::vector<std::uint8_t>>::failure(received);
+    // A frame names the one it answers. The answer to an earlier request that
+    // was given up on may still arrive; it is not the answer to this one. An
+    // error without a correlation concerns the whole session.
+    const bool answers_this = frame.correlation == asked;
+    const bool concerns_all =
+        frame.type == wire::MessageType::ErrorResponse && frame.correlation == 0;
+    if (answers_this || concerns_all) return open_reply(frame, std::move(body), expected);
+  }
 }
 
 Result<wire::SimpleAck> Client::heartbeat() {
@@ -327,7 +378,7 @@ Result<wire::RegisterAttemptResponse> Client::replace_attempt(RequestId request,
 
 Result<Decision> Client::evaluate(const TrafficRequest& request) {
   wire::EvaluateTrafficMessage body;
-  body.request = request;
+  body.request = for_the_wire(request);
   Writer writer;
   body.encode(writer);
   if (!writer.ok()) {
@@ -372,6 +423,10 @@ Result<wire::RegisterTransferResponse> Client::register_transfer(
     const TransferRegistration& registration) {
   wire::RegisterTransferMessage body;
   body.registration = registration;
+  if (registration.deadline.is_set()) {
+    body.registration.deadline =
+        Instant::at(static_cast<std::int64_t>(remaining_nanos(registration.deadline)));
+  }
   Writer writer;
   body.encode(writer);
   if (!writer.ok()) {
@@ -392,7 +447,7 @@ Result<wire::RegisterTransferResponse> Client::register_transfer(
 
 Result<wire::TransferDecisionResponse> Client::authorize_transfer(const TrafficRequest& request) {
   wire::AuthorizeTransferMessage body;
-  body.request = request;
+  body.request = for_the_wire(request);
   Writer writer;
   body.encode(writer);
   auto response = exchange(wire::MessageType::AuthorizeTransfer,

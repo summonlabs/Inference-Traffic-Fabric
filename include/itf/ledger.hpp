@@ -219,6 +219,8 @@ class RequestLedger {
     std::int64_t opened_at_nanos = 0;
   };
 
+  /// Marks a live attempt that another one takes over from.
+  void retire_displaced_attempt(RequestRecord& record, std::int64_t now_nanos);
   void evict_if_needed();
   void refresh_request_counts();
   void release_request_flows(RequestRecord& record);

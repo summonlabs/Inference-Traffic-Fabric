@@ -29,8 +29,10 @@ std::string_view to_string(EvidenceProvenance value) noexcept {
 bool TopologyEvidence::is_valid() const noexcept {
   if (provenance == EvidenceProvenance::Unknown) return false;
   if (node_count == 0) return false;
-  if (link_count > node_count * node_count) return false;
-  if (accelerator_count > node_count * 64U) return false;
+  // In 64 bits: the product of two 32-bit counts wraps from 65536 nodes on.
+  const std::uint64_t nodes = node_count;
+  if (link_count > nodes * nodes) return false;
+  if (accelerator_count > nodes * 64U) return false;
   return true;
 }
 

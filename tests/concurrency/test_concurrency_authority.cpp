@@ -15,7 +15,6 @@ namespace {
 using namespace itf;
 
 constexpr std::uint64_t kModelHash = 0xC0C0C0C0C0C0C0C0ULL;
-constexpr std::uint64_t kStateHash = 0xD0D0D0D0D0D0D0D0ULL;
 
 ITF_TEST(concurrent_cancellation_always_wins) {
   CoordinatorConfig config;

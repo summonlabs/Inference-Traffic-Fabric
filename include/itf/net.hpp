@@ -93,12 +93,13 @@ class TcpListener {
   /// elapsed without a connection, so callers can re-check their stop flag.
   Result<TcpStream> accept(std::int64_t timeout_nanos);
 
-  [[nodiscard]] bool valid() const noexcept { return handle_ != kInvalidHandle; }
+  [[nodiscard]] bool valid() const noexcept { return handle_.load() != kInvalidHandle; }
   [[nodiscard]] std::uint16_t port() const noexcept { return port_; }
   void close() noexcept;
 
  private:
-  std::intptr_t handle_ = kInvalidHandle;
+  /// Read by the accepting thread while another one closes the listener.
+  std::atomic<std::intptr_t> handle_{kInvalidHandle};
   std::uint16_t port_ = 0;
 };
 

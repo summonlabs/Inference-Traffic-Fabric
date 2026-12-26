@@ -60,7 +60,12 @@ be mistaken for a continuation.
 | `HEARTBEAT` / `SHUTDOWN` | peer to coordinator | liveness and shutdown |
 
 Each request type has exactly one response type, resolved by `wire::response_type_for` rather than
-by enum adjacency.
+by enum adjacency. The correlation says which request a frame answers: a client that gave up on a
+request does not take its late answer for the answer to the next one.
+
+Deadlines travel as durations. An absolute instant belongs to the clock of the process that made it, so
+the client turns it into the time that remains, also in a transfer registration, and the coordinator
+refuses an absolute deadline in a traffic request with `MALFORMED_INPUT`.
 
 ## Adversarial behavior
 

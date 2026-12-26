@@ -10,15 +10,15 @@
 #include <utility>
 
 namespace itf {
+
 namespace {
 
-[[nodiscard]] bool is_live_lifecycle(RequestLifecycle lifecycle) noexcept {
-  return lifecycle == RequestLifecycle::Registered || lifecycle == RequestLifecycle::Active ||
-         lifecycle == RequestLifecycle::Completing || lifecycle == RequestLifecycle::Interrupted;
+[[nodiscard]] std::uint64_t add_saturating(std::uint64_t a, std::uint64_t b) noexcept {
+  std::uint64_t sum = 0;
+  return checked_add(a, b, sum) ? sum : UINT64_MAX;
 }
 
 }  // namespace
-
 std::string_view to_string(RequestLifecycle value) noexcept {
   switch (value) {
     case RequestLifecycle::Unknown: return "UNKNOWN";
@@ -166,6 +166,15 @@ Result<RequestGeneration> RequestLedger::register_request(RequestId id, std::int
   return Result<RequestGeneration>::success(record.generation);
 }
 
+void RequestLedger::retire_displaced_attempt(RequestRecord& record, std::int64_t now_nanos) {
+  AttemptRecord* displaced = record.find_attempt(record.current_attempt);
+  if (displaced == nullptr || is_terminal(displaced->lifecycle)) return;
+  displaced->lifecycle = AttemptLifecycle::Superseded;
+  displaced->terminal_reason = ReasonCode::AttemptSuperseded;
+  displaced->updated_at_nanos = now_nanos;
+  accounting_.attempts_superseded += 1;
+}
+
 Result<AttemptGeneration> RequestLedger::register_attempt(RequestId id, AttemptId attempt,
                                                           std::uint64_t model_hash,
                                                           ModelGeneration model_generation,
@@ -196,6 +205,7 @@ Result<AttemptGeneration> RequestLedger::register_attempt(RequestId id, AttemptI
     return Result<AttemptGeneration>::failure(StatusCode::CapacityExhausted,
                                               "attempt limit reached for request");
   }
+  retire_displaced_attempt(record, now_nanos);
   AttemptRecord entry;
   entry.id = attempt;
   entry.generation = AttemptGeneration::from(record.attempt_count + 1);
@@ -237,10 +247,17 @@ Result<AttemptGeneration> RequestLedger::revalidate_request(RequestId id, Attemp
   if (attempt.is_nil()) {
     return Result<AttemptGeneration>::failure(StatusCode::InvalidArgument, "nil attempt id");
   }
+  if (record.find_attempt(attempt) != nullptr) {
+    // An attempt from before the restart stays fenced; it cannot re-establish
+    // authority under the identity it lost.
+    return Result<AttemptGeneration>::failure(StatusCode::AlreadyExists,
+                                              "attempt id already bound to this request");
+  }
   if (record.attempt_count >= limits_.max_attempts_per_request) {
     return Result<AttemptGeneration>::failure(StatusCode::CapacityExhausted,
                                               "attempt limit reached for request");
   }
+  retire_displaced_attempt(record, now_nanos);
   AttemptRecord entry;
   entry.id = attempt;
   entry.generation = AttemptGeneration::from(record.attempt_count + 1);
@@ -329,6 +346,13 @@ Result<AttemptGeneration> RequestLedger::fail_attempt(RequestId id, AttemptId at
     }
     return Result<AttemptGeneration>::failure(StatusCode::Conflict, "attempt is terminal");
   }
+  if (record.requires_revalidation) {
+    // As for a completion: an attempt from before a restart does not inherit
+    // the right to end the request.
+    return Result<AttemptGeneration>::failure(
+        StatusCode::RevalidationRequired,
+        "request interrupted by coordinator restart requires revalidation");
+  }
   entry->lifecycle = AttemptLifecycle::Failed;
   entry->stage = ServingStage::Failed;
   entry->failure_published = true;
@@ -359,6 +383,11 @@ Result<AttemptGeneration> RequestLedger::supersede_attempt(RequestId id, Attempt
   RequestRecord& record = iterator->second;
   if (is_terminal(record.lifecycle)) {
     return Result<AttemptGeneration>::failure(StatusCode::Conflict, "request is terminal");
+  }
+  if (record.requires_revalidation) {
+    return Result<AttemptGeneration>::failure(
+        StatusCode::RevalidationRequired,
+        "request interrupted by coordinator restart requires revalidation");
   }
   AttemptRecord* entry = record.find_attempt(attempt);
   if (entry == nullptr) {
@@ -508,6 +537,16 @@ Result<PublishOutcome> RequestLedger::publish_completion(const CompletionPublica
     outcome.disposition = PublishOutcome::Disposition::Refused;
     outcome.refusal = StatusCode::Cancelled;
     outcome.reason = ReasonCode::RejectedRequestCancelled;
+    accounting_.completions_refused += 1;
+    return Result<PublishOutcome>::success(outcome);
+  }
+  if (record.lifecycle == RequestLifecycle::Completed &&
+      !record.is_current_attempt(publication.attempt)) {
+    // Another attempt committed this request. What a displaced one publishes
+    // is not a repetition of that commit.
+    outcome.disposition = PublishOutcome::Disposition::Refused;
+    outcome.refusal = StatusCode::StaleGeneration;
+    outcome.reason = ReasonCode::RejectedStaleAttempt;
     accounting_.completions_refused += 1;
     return Result<PublishOutcome>::success(outcome);
   }
@@ -678,6 +717,7 @@ Result<FlowId> RequestLedger::open_flow(RequestId id, AttemptId attempt, Traffic
   FlowRecord flow_record;
   flow_record.id = flow;
   flow_record.request = id;
+  flow_record.attempt = attempt;
   flow_record.traffic = traffic;
   flow_record.declared_bytes = declared_bytes;
   flow_record.opened_at_nanos = now_nanos;
@@ -712,25 +752,30 @@ Status RequestLedger::record_flow_bytes(FlowId flow, std::uint64_t bytes, bool i
   const auto iterator = flows_.find(flow);
   if (iterator == flows_.end()) return Status(StatusCode::NotFound, "unknown flow");
   FlowRecord& record = iterator->second;
-  std::uint64_t updated = 0;
-  if (!checked_add(record.observed_bytes, bytes, updated)) {
+  std::uint64_t observed = 0;
+  if (!checked_add(record.observed_bytes, bytes, observed)) {
     return Status(StatusCode::BoundsExceeded, "flow byte accounting overflow");
   }
-  record.observed_bytes = updated;
   const auto request_iterator = requests_.find(record.request);
-  if (request_iterator == requests_.end()) return Status::success();
+  if (request_iterator == requests_.end()) {
+    record.observed_bytes = observed;
+    return Status::success();
+  }
+  // Every sum is checked before the first one is written, so a refused report
+  // changes nothing.
   RequestRecord& request = request_iterator->second;
-  std::uint64_t total = 0;
-  if (inbound) {
-    if (!checked_add(request.bytes_in, bytes, total)) {
-      return Status(StatusCode::BoundsExceeded, "request inbound byte accounting overflow");
-    }
-    request.bytes_in = total;
-  } else {
-    if (!checked_add(request.bytes_out, bytes, total)) {
-      return Status(StatusCode::BoundsExceeded, "request outbound byte accounting overflow");
-    }
-    request.bytes_out = total;
+  AttemptRecord* attempt = request.find_attempt(record.attempt);
+  std::uint64_t& request_total = inbound ? request.bytes_in : request.bytes_out;
+  std::uint64_t updated = 0;
+  if (!checked_add(request_total, bytes, updated)) {
+    return Status(StatusCode::BoundsExceeded, inbound ? "request inbound byte accounting overflow"
+                                                      : "request outbound byte accounting overflow");
+  }
+  record.observed_bytes = observed;
+  request_total = updated;
+  if (attempt != nullptr) {
+    std::uint64_t& attempt_total = inbound ? attempt->bytes_in : attempt->bytes_out;
+    attempt_total = add_saturating(attempt_total, bytes);
   }
   return Status::success();
 }
@@ -751,13 +796,13 @@ Status RequestLedger::record_decision(RequestId id, AttemptId attempt, TrafficCl
     case DecisionOutcome::Allowed:
       if (class_entry != nullptr) {
         class_entry->allowed += 1;
-        class_entry->bytes_allowed += bytes;
+        class_entry->bytes_allowed = add_saturating(class_entry->bytes_allowed, bytes);
       }
       break;
     case DecisionOutcome::Degraded:
       if (class_entry != nullptr) {
         class_entry->degraded += 1;
-        class_entry->bytes_allowed += bytes;
+        class_entry->bytes_allowed = add_saturating(class_entry->bytes_allowed, bytes);
       }
       break;
     case DecisionOutcome::Deferred:
@@ -765,7 +810,7 @@ Status RequestLedger::record_decision(RequestId id, AttemptId attempt, TrafficCl
       if (entry != nullptr) entry->defers += 1;
       if (class_entry != nullptr) {
         class_entry->deferred += 1;
-        class_entry->bytes_deferred += bytes;
+        class_entry->bytes_deferred = add_saturating(class_entry->bytes_deferred, bytes);
       }
       break;
     case DecisionOutcome::Rejected:
@@ -773,7 +818,7 @@ Status RequestLedger::record_decision(RequestId id, AttemptId attempt, TrafficCl
       if (entry != nullptr) entry->rejections += 1;
       if (class_entry != nullptr) {
         class_entry->rejected += 1;
-        class_entry->bytes_rejected += bytes;
+        class_entry->bytes_rejected = add_saturating(class_entry->bytes_rejected, bytes);
       }
       break;
     case DecisionOutcome::Unknown:
@@ -897,6 +942,9 @@ std::vector<RequestRecord> RequestLedger::export_live_records() const {
   for (const auto& entry : requests_) {
     if (!is_terminal(entry.second.lifecycle)) out.push_back(entry.second);
   }
+  // By identity: the document must not depend on the order of a hash table.
+  std::sort(out.begin(), out.end(),
+            [](const RequestRecord& a, const RequestRecord& b) { return a.id < b.id; });
   return out;
 }
 

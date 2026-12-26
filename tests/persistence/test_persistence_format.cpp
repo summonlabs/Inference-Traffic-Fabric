@@ -1,6 +1,8 @@
 // Copyright 2026 Summon Software Labs.
 // Licensed under the Apache License, Version 2.0.
 
+#include <algorithm>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -59,8 +61,9 @@ std::vector<std::uint8_t> build_raw_snapshot(ByteSpan payload, std::uint16_t ver
       Crc32c::compute(ByteSpan(header.data(), SnapshotStore::kHeaderBytes - sizeof(std::uint32_t)));
   if (corrupt_header_crc) header_crc ^= 0xFFFFFFFFU;
   store_u32(header.data() + 20, header_crc);
-  std::vector<std::uint8_t> file = header;
-  file.insert(file.end(), payload.begin(), payload.end());
+  std::vector<std::uint8_t> file(header.size() + payload.size());
+  std::copy(header.begin(), header.end(), file.begin());
+  std::copy(payload.begin(), payload.end(), file.begin() + static_cast<std::ptrdiff_t>(header.size()));
   return file;
 }
 

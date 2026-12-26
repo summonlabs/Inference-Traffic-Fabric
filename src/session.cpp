@@ -315,6 +315,28 @@ void Server::serve_session(std::shared_ptr<SessionSlot> slot) {
                correlation);
   };
 
+  // Read one part of a frame. A peer may pause inside it: what has arrived is
+  // kept, a stop request is noticed, and only the idle timeout gives up.
+  const auto read_part = [&](MutableByteSpan part) -> Status {
+    std::size_t offset = 0;
+    while (offset < part.size()) {
+      if (stopping_.load()) return Status(StatusCode::ShuttingDown, "server is stopping");
+      const auto received = stream.read_some(part.subspan(offset), config_.io_timeout_nanos);
+      if (received.ok()) {
+        if (received.value() == 0) return Status(StatusCode::Closed, "peer closed the connection");
+        offset += received.value();
+        continue;
+      }
+      if (received.code() != StatusCode::NotFound) return received.status();
+      if (config_.idle_timeout_nanos > 0 &&
+          std::chrono::steady_clock::now() - waiting_since >=
+              std::chrono::nanoseconds(config_.idle_timeout_nanos)) {
+        return Status(StatusCode::NotFound, "peer stayed silent for the idle timeout");
+      }
+    }
+    return Status::success();
+  };
+
   for (;;) {
     if (stopping_.load()) break;
     if (frame_handled) {
@@ -322,23 +344,10 @@ void Server::serve_session(std::shared_ptr<SessionSlot> slot) {
       waiting_since = std::chrono::steady_clock::now();
     }
     std::vector<std::uint8_t> header(wire::kHeaderBytes, 0);
-    const Status read_header =
-        stream.read_exact(MutableByteSpan(header.data(), header.size()), config_.io_timeout_nanos);
-    if (!read_header.ok()) {
-      if (read_header.code() == StatusCode::NotFound) {
-        // No frame arrived within the wait. A peer that stays silent for the
-        // idle timeout gives its slot back: otherwise connections that went
-        // quiet, or that never sent a handshake at all, would hold the
-        // bounded session table until the server was restarted.
-        if (config_.idle_timeout_nanos > 0 &&
-            std::chrono::steady_clock::now() - waiting_since >=
-                std::chrono::nanoseconds(config_.idle_timeout_nanos)) {
-          break;
-        }
-        continue;
-      }
-      break;
-    }
+    // A peer that stays silent for the idle timeout gives its slot back:
+    // otherwise connections that went quiet, or that never sent a handshake at
+    // all, would hold the bounded session table until the server was restarted.
+    if (!read_part(MutableByteSpan(header.data(), header.size())).ok()) break;
     frame_handled = true;
     const auto decoded = wire::decode_header(ByteSpan(header.data(), header.size()), max_payload);
     if (!decoded.ok()) {
@@ -351,8 +360,8 @@ void Server::serve_session(std::shared_ptr<SessionSlot> slot) {
     const wire::FrameHeader frame = decoded.value();
     std::vector<std::uint8_t> payload(frame.payload_length, 0);
     if (!payload.empty()) {
-      const Status read_payload =
-          stream.read_exact(MutableByteSpan(payload.data(), payload.size()), config_.io_timeout_nanos);
+      waiting_since = std::chrono::steady_clock::now();
+      const Status read_payload = read_part(MutableByteSpan(payload.data(), payload.size()));
       if (!read_payload.ok()) {
         bump(&SessionStats::frames_invalid, 1);
         break;
@@ -449,6 +458,11 @@ void Server::serve_session(std::shared_ptr<SessionSlot> slot) {
     if (reply_type == wire::MessageType::Invalid) {
       send_error(StatusCode::Unsupported, frame.type, "message type has no response mapping",
                  frame.sequence);
+      continue;
+    }
+    if (reply.size() > max_payload) {
+      send_error(StatusCode::BoundsExceeded, frame.type,
+                 "response exceeds the negotiated frame limit", frame.sequence);
       continue;
     }
     if (!send(reply_type, ByteSpan(reply.data(), reply.size()), frame.sequence).ok()) break;

@@ -27,8 +27,9 @@ Measurements below are from the Release build on the development host.
 | `test_protocol_replay` | protocol | 42 | replayed and reordered sequences refused, persistent replay closing the session, corrupted payloads refused by checksum, per-session sequence isolation. |
 | `test_multiprocess_serving` | multiprocess | 65 | real coordinator and worker processes: a 1 MiB KV transfer with content verification, cancellation revoking a completed data transfer's authority, a killed prefill worker whose attempt cannot later publish success, and a live decode replacement fencing the retired attempt. |
 | `test_multiprocess_restart` | multiprocess | 42 | abrupt coordinator death and restart over a durable snapshot, model advancement refused until revalidation, corrupt and truncated snapshots preventing startup, and a removed snapshot starting a fresh epoch. |
+| `test_contract_*` (coordinator, ledger, persistence, transport, service) | contract | - | one case for each promise of the README and of these documents that was once broken; `--case NAME` runs exactly one. |
 
-Total: **20 suites, 3121 checks, 0 failures** in Release. The same suites pass in Debug and under
+Total without the contract suites: **20 suites, 3121 checks, 0 failures** in Release. The same suites pass in Debug and under
 AddressSanitizer (`-DITF_ENABLE_ASAN=ON`).
 
 ## Seed reproducibility

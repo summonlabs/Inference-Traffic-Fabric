@@ -517,8 +517,12 @@ Result<RequestRecord> decode_request_record(Reader& reader) {
     return Result<RequestRecord>::failure(StatusCode::MalformedInput,
                                           "request record is missing its current attempt");
   }
-  if (record.lifecycle != RequestLifecycle::Unknown && attempt_count == 0 &&
-      record.lifecycle != RequestLifecycle::Registered) {
+  // A request can be cancelled, or interrupted by a restart, before its first
+  // attempt. Only what an attempt brings about needs one.
+  if (attempt_count == 0 && (record.lifecycle == RequestLifecycle::Active ||
+                             record.lifecycle == RequestLifecycle::Completing ||
+                             record.lifecycle == RequestLifecycle::Completed ||
+                             record.lifecycle == RequestLifecycle::Failed)) {
     return Result<RequestRecord>::failure(StatusCode::MalformedInput,
                                           "request record has no attempts");
   }

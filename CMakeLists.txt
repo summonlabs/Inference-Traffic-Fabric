@@ -43,10 +43,11 @@ endif()
 
 if(ITF_ENABLE_ASAN)
   if(MSVC)
-    add_compile_options(/fsanitize=address)
-    add_link_options(/fsanitize=address)
+    # For the host compiler only: nvcc takes the switch for a second input file.
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:/fsanitize=address>")
+    add_link_options(/INCREMENTAL:NO)
   else()
-    add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-fsanitize=address;-fno-omit-frame-pointer>")
     add_link_options(-fsanitize=address)
   endif()
   add_compile_definitions(ITF_ASAN_ENABLED=1)
@@ -74,8 +75,10 @@ find_package(Threads REQUIRED)
 # ---------------------------------------------------------------------------
 # Core library: deterministic policy and state machine. No sockets.
 # ---------------------------------------------------------------------------
+# Always static: neither library exports symbols of its own, so a parent project that
+# sets BUILD_SHARED_LIBS would otherwise get libraries nothing can link.
 add_library(
-  itf_core
+  itf_core STATIC
   src/error.cpp
   src/time.cpp
   src/crc32c.cpp
@@ -101,7 +104,7 @@ target_link_libraries(itf_core PUBLIC Threads::Threads)
 # Network library: framing, sessions, client.
 # ---------------------------------------------------------------------------
 add_library(
-  itf_net
+  itf_net STATIC
   src/wire.cpp
   src/messages.cpp
   src/net.cpp
@@ -133,6 +136,15 @@ if(NOT ITF_CUDA STREQUAL "OFF")
     endif()
     enable_language(CUDA)
     set(ITF_CUDA_ENABLED ON)
+    if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND NOT CMAKE_CUDA_ARCHITECTURES_NATIVE MATCHES "^[0-9]")
+      # A toolkit without a visible device: there is nothing to build the probe
+      # for, and "native" would stop the whole project.
+      if(ITF_CUDA STREQUAL "ON")
+        message(FATAL_ERROR "ITF_CUDA=ON but no CUDA device was detected")
+      endif()
+      message(STATUS "No CUDA device was detected: building the UNSUPPORTED accelerator stub")
+      set(ITF_CUDA_ENABLED OFF)
+    endif()
   elseif(ITF_CUDA STREQUAL "ON")
     message(FATAL_ERROR "ITF_CUDA=ON but no CUDA compiler was found")
   endif()
@@ -147,6 +159,13 @@ if(ITF_CUDA_ENABLED)
   # conflicts with the DLL runtime the project uses).
   if(MSVC)
     target_link_options(itf_accel PRIVATE /NODEFAULTLIB:LIBCMT)
+    if(ITF_ENABLE_ASAN)
+      # The device source is compiled without the sanitizer, so the containers of
+      # this library must not be annotated in one half of it only.
+      target_compile_definitions(
+        itf_accel PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:_DISABLE_STRING_ANNOTATION;_DISABLE_VECTOR_ANNOTATION>"
+      )
+    endif()
   endif()
   set_target_properties(
     itf_accel
@@ -154,7 +173,7 @@ if(ITF_CUDA_ENABLED)
   )
   target_include_directories(itf_accel PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 else()
-  add_library(itf_accel src/accel_common.cpp src/accel_stub.cpp)
+  add_library(itf_accel STATIC src/accel_common.cpp src/accel_stub.cpp)
 endif()
 add_library(itf::accel ALIAS itf_accel)
 set_target_properties(itf_accel PROPERTIES EXPORT_NAME accel)
@@ -242,6 +261,13 @@ if(ITF_BUILD_TESTS)
   itf_add_test(test_protocol_replay protocol)
   itf_add_test(test_multiprocess_serving multiprocess)
   itf_add_test(test_multiprocess_restart multiprocess)
+
+  # Contract suites: one case for each documented promise that was once broken.
+  foreach(part coordinator ledger persistence transport service)
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/contract/test_contract_${part}.cpp")
+      itf_add_test(test_contract_${part} contract)
+    endif()
+  endforeach()
 endif()
 
 # ---------------------------------------------------------------------------

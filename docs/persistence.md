@@ -22,6 +22,7 @@ registries, terminal request history and every live request.
 | Condition | Status |
 | --- | --- |
 | file absent | `NOT_FOUND` |
+| file present but not readable (locked, no access) | `IO_ERROR` |
 | shorter than the header | `MALFORMED_INPUT` |
 | magic mismatch | `MALFORMED_INPUT` |
 | unknown format version | `UNSUPPORTED_VERSION` |

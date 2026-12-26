@@ -5,6 +5,8 @@
 #ifndef ITF_IDS_HPP
 #define ITF_IDS_HPP
 
+#include "itf/explanation_rule.hpp"
+
 #include <cstdint>
 #include <functional>
 #include <optional>

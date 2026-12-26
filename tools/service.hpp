@@ -26,7 +26,8 @@ struct ServiceConfig {
   /// Zero snapshots after every mutating message.
   std::int64_t snapshot_interval_nanos = 0;
   bool persist = false;
-  /// Refuse sessions from peers whose address is not a loopback address.
+  /// Serve peers on this host only: start() refuses to bind an address that is
+  /// not a loopback address.
   bool loopback_only = true;
 };
 
@@ -59,7 +60,8 @@ class CoordinatorService final : public net::MessageHandler {
 
   /// Copies durable state under the coordinator lock and writes it outside.
   Status save_snapshot();
-  [[nodiscard]] const std::string& last_snapshot_error() const noexcept {
+  [[nodiscard]] std::string last_snapshot_error() const {
+    std::lock_guard<std::mutex> guard(snapshot_mutex_);
     return last_snapshot_error_;
   }
 
@@ -74,7 +76,7 @@ class CoordinatorService final : public net::MessageHandler {
   /// True between a successful start() and the stop() that ends it. Only a
   /// coordinator that actually booted has state worth writing on the way out.
   bool started_ = false;
-  std::mutex snapshot_mutex_;
+  mutable std::mutex snapshot_mutex_;
   std::int64_t last_snapshot_nanos_ = 0;
   std::string last_snapshot_error_;
 };

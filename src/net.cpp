@@ -25,6 +25,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -35,10 +36,14 @@ namespace {
 
 #if defined(_WIN32)
 using native_socket = SOCKET;
+using io_length = int;
+using address_length = int;
 constexpr native_socket kInvalidNative = INVALID_SOCKET;
 std::atomic<int> g_socket_references{0};
 #else
 using native_socket = int;
+using io_length = std::size_t;
+using address_length = socklen_t;
 constexpr native_socket kInvalidNative = -1;
 #endif
 
@@ -78,6 +83,14 @@ void shutdown_native(native_socket handle) noexcept {
 #endif
 }
 
+/// Flags for every send: a peer that has left is an error to report, not a
+/// signal that ends the process.
+#if defined(_WIN32)
+constexpr int kSendFlags = 0;
+#else
+constexpr int kSendFlags = MSG_NOSIGNAL;
+#endif
+
 [[nodiscard]] bool would_block() noexcept {
 #if defined(_WIN32)
   const int error = WSAGetLastError();
@@ -90,7 +103,7 @@ void shutdown_native(native_socket handle) noexcept {
 Status set_blocking(native_socket handle, bool blocking) {
 #if defined(_WIN32)
   u_long mode = blocking ? 0UL : 1UL;
-  if (ioctlsocket(handle, FIONBIO, &mode) != 0) {
+  if (ioctlsocket(handle, static_cast<long>(FIONBIO), &mode) != 0) {
     return Status(StatusCode::IoError, "cannot change socket blocking mode");
   }
   return Status::success();
@@ -115,6 +128,8 @@ Status set_blocking(native_socket handle, bool blocking) {
 /// Returns 1 when ready, 0 on timeout and -1 on error.
 int wait_socket(native_socket handle, bool for_read, std::int64_t timeout_nanos) {
   if (!is_valid(handle)) return -1;
+  const std::int64_t bounded = clamp_select_timeout(timeout_nanos);
+#if defined(_WIN32)
   fd_set read_set;
   fd_set write_set;
   FD_ZERO(&read_set);
@@ -124,12 +139,19 @@ int wait_socket(native_socket handle, bool for_read, std::int64_t timeout_nanos)
   } else {
     FD_SET(handle, &write_set);
   }
-  const std::int64_t bounded = clamp_select_timeout(timeout_nanos);
   timeval timeout;
   timeout.tv_sec = static_cast<long>(bounded / 1000000000LL);
   timeout.tv_usec = static_cast<long>((bounded % 1000000000LL) / 1000LL);
-  const int ready = ::select(static_cast<int>(handle) + 1, &read_set, &write_set, nullptr, &timeout);
+  return ::select(static_cast<int>(handle) + 1, &read_set, &write_set, nullptr, &timeout);
+#else
+  // Not select(): a descriptor beyond FD_SETSIZE would write past the set.
+  pollfd entry{};
+  entry.fd = handle;
+  entry.events = for_read ? POLLIN : POLLOUT;
+  const int ready = ::poll(&entry, 1, static_cast<int>((bounded + 999999LL) / 1000000LL));
+  if (ready < 0 && errno == EINTR) return 0;  // the caller decides whether to wait again
   return ready;
+#endif
 }
 
 [[nodiscard]] std::string format_endpoint(const sockaddr_storage& address) {
@@ -234,7 +256,7 @@ Result<TcpStream> TcpStream::connect(std::string_view host, std::uint16_t port,
       continue;
     }
     int result = ::connect(handle, candidate->ai_addr,
-                           static_cast<int>(candidate->ai_addrlen));
+                           static_cast<address_length>(candidate->ai_addrlen));
     if (result != 0 && would_block()) {
       const int ready = wait_socket(handle, false, connect_timeout_nanos);
       if (ready == 1) {
@@ -297,8 +319,8 @@ Result<std::size_t> TcpStream::read_some(MutableByteSpan buffer, std::int64_t ti
   if (ready < 0) {
     return Result<std::size_t>::failure(StatusCode::Closed, "socket wait failed");
   }
-  const int received = ::recv(to_native(handle_), reinterpret_cast<char*>(buffer.data()),
-                              static_cast<int>(buffer.size()), 0);
+  const auto received = ::recv(to_native(handle_), reinterpret_cast<char*>(buffer.data()),
+                              static_cast<io_length>(buffer.size()), 0);
   if (received == 0) return Result<std::size_t>::success(0);
   if (received < 0) {
     return Result<std::size_t>::failure(StatusCode::IoError,
@@ -313,11 +335,14 @@ Status TcpStream::read_exact(MutableByteSpan buffer, std::int64_t timeout_nanos)
     if (!valid()) return Status(StatusCode::Closed, "socket is closed");
     const int ready = wait_socket(to_native(handle_), true, timeout_nanos);
     if (ready == 0) {
-      return Status(StatusCode::NotFound, "read wait elapsed");
+      // Nothing was taken from the stream: the caller may wait again. After the
+      // first byte it may not, because the bytes read so far are gone with it.
+      return offset == 0 ? Status(StatusCode::NotFound, "read wait elapsed")
+                         : Status(StatusCode::IoError, "read wait elapsed inside a message");
     }
     if (ready < 0) return Status(StatusCode::Closed, "socket wait failed");
-    const int received = ::recv(to_native(handle_), reinterpret_cast<char*>(buffer.data() + offset),
-                                static_cast<int>(buffer.size() - offset), 0);
+    const auto received = ::recv(to_native(handle_), reinterpret_cast<char*>(buffer.data() + offset),
+                                static_cast<io_length>(buffer.size() - offset), 0);
     if (received == 0) return Status(StatusCode::Closed, "peer closed the connection");
     if (received < 0) {
       return Status(StatusCode::IoError, "receive failed: " + last_socket_error());
@@ -330,8 +355,8 @@ Status TcpStream::read_exact(MutableByteSpan buffer, std::int64_t timeout_nanos)
 Result<std::size_t> TcpStream::write(ByteSpan buffer) {
   if (!valid()) return Result<std::size_t>::failure(StatusCode::Closed, "socket is closed");
   if (buffer.empty()) return Result<std::size_t>::success(0);
-  const int sent = ::send(to_native(handle_), reinterpret_cast<const char*>(buffer.data()),
-                          static_cast<int>(buffer.size()), 0);
+  const auto sent = ::send(to_native(handle_), reinterpret_cast<const char*>(buffer.data()),
+                          static_cast<io_length>(buffer.size()), kSendFlags);
   if (sent < 0) {
     return Result<std::size_t>::failure(StatusCode::IoError, "send failed: " + last_socket_error());
   }
@@ -342,8 +367,8 @@ Status TcpStream::write_all(ByteSpan buffer) {
   std::size_t offset = 0;
   while (offset < buffer.size()) {
     if (!valid()) return Status(StatusCode::Closed, "socket is closed");
-    const int sent = ::send(to_native(handle_), reinterpret_cast<const char*>(buffer.data() + offset),
-                            static_cast<int>(buffer.size() - offset), 0);
+    const auto sent = ::send(to_native(handle_), reinterpret_cast<const char*>(buffer.data() + offset),
+                            static_cast<io_length>(buffer.size() - offset), kSendFlags);
     if (sent <= 0) {
       if (sent < 0 && would_block()) {
         const int ready = wait_socket(to_native(handle_), false, 5000000000LL);
@@ -380,14 +405,14 @@ void TcpStream::set_nodelay(bool enabled) noexcept {
   if (!valid()) return;
   const int value = enabled ? 1 : 0;
   (void)::setsockopt(to_native(handle_), IPPROTO_TCP, TCP_NODELAY,
-                     reinterpret_cast<const char*>(&value), static_cast<int>(sizeof(value)));
+                     reinterpret_cast<const char*>(&value), static_cast<address_length>(sizeof(value)));
 }
 
 void TcpStream::set_keepalive(bool enabled) noexcept {
   if (!valid()) return;
   const int value = enabled ? 1 : 0;
   (void)::setsockopt(to_native(handle_), SOL_SOCKET, SO_KEEPALIVE,
-                     reinterpret_cast<const char*>(&value), static_cast<int>(sizeof(value)));
+                     reinterpret_cast<const char*>(&value), static_cast<address_length>(sizeof(value)));
 }
 
 std::uint16_t TcpStream::local_port() const noexcept {
@@ -429,17 +454,15 @@ std::uint16_t TcpStream::remote_port() const noexcept {
 TcpListener::~TcpListener() { close(); }
 
 TcpListener::TcpListener(TcpListener&& other) noexcept
-    : handle_(other.handle_), port_(other.port_) {
-  other.handle_ = kInvalidHandle;
+    : handle_(other.handle_.exchange(kInvalidHandle)), port_(other.port_) {
   other.port_ = 0;
 }
 
 TcpListener& TcpListener::operator=(TcpListener&& other) noexcept {
   if (this != &other) {
     close();
-    handle_ = other.handle_;
+    handle_.store(other.handle_.exchange(kInvalidHandle));
     port_ = other.port_;
-    other.handle_ = kInvalidHandle;
     other.port_ = 0;
   }
   return *this;
@@ -477,7 +500,7 @@ Result<TcpListener> TcpListener::bind(const ListenConfig& config) {
     (void)::setsockopt(handle, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse),
                        sizeof(reuse));
 #endif
-    if (::bind(handle, candidate->ai_addr, static_cast<int>(candidate->ai_addrlen)) != 0) {
+    if (::bind(handle, candidate->ai_addr, static_cast<address_length>(candidate->ai_addrlen)) != 0) {
       last_failure = Status(StatusCode::IoError, "bind failed: " + last_socket_error());
       close_native(handle);
       continue;
@@ -536,16 +559,15 @@ Result<TcpStream> TcpListener::accept(std::int64_t timeout_nanos) {
 }
 
 void TcpListener::close() noexcept {
-  const native_socket handle = to_native(handle_);
-  handle_ = kInvalidHandle;
-  close_native(handle);
+  close_native(to_native(handle_.exchange(kInvalidHandle)));
 }
 
 bool is_loopback_address(std::string_view address) noexcept {
   if (address == "::1") return true;
   if (address == "localhost") return true;
-  if (address.size() >= 4 && address.compare(0, 4, "127.") == 0) return true;
-  return false;
+  if (address.size() < 4 || address.compare(0, 4, "127.") != 0) return false;
+  // A host name may begin like this as well; an address holds nothing else.
+  return address.find_first_not_of("0123456789.") == std::string_view::npos;
 }
 
 }  // namespace itf::net

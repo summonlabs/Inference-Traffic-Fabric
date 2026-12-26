@@ -67,9 +67,12 @@ std::uint64_t seed() { return g_seed; }
 bool verbose() { return g_verbose; }
 
 int run_all(const char* suite_name, int argc, char** argv) {
+  std::string only;
   for (int index = 1; index < argc; ++index) {
     if (std::strcmp(argv[index], "--seed") == 0 && index + 1 < argc) {
       g_seed = std::strtoull(argv[++index], nullptr, 10);
+    } else if (std::strcmp(argv[index], "--case") == 0 && index + 1 < argc) {
+      only = argv[++index];
     } else if (std::strcmp(argv[index], "--verbose") == 0) {
       g_verbose = true;
     }
@@ -78,7 +81,10 @@ int run_all(const char* suite_name, int argc, char** argv) {
               static_cast<unsigned long long>(g_seed), registry().size());
   const int failures_before = g_failures.load();
   const auto started = std::chrono::steady_clock::now();
+  std::size_t ran = 0;
   for (const TestCase& test_case : registry()) {
+    if (!only.empty() && only != test_case.name) continue;
+    ++ran;
     const int before = g_failures.load();
     std::printf("- %s\n", test_case.name);
     (void)std::fflush(stdout);
@@ -87,6 +93,10 @@ int run_all(const char* suite_name, int argc, char** argv) {
       std::printf("  (case %s recorded %d failure(s))\n", test_case.name,
                   g_failures.load() - before);
     }
+  }
+  if (!only.empty() && ran == 0) {
+    std::printf("no case is named %s\n", only.c_str());
+    return 2;
   }
   const auto finished = std::chrono::steady_clock::now();
   const auto elapsed =

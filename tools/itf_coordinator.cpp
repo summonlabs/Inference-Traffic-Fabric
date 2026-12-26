@@ -8,6 +8,7 @@
 #include <string_view>
 #include <vector>
 
+#include "itf/net.hpp"
 #include "service.hpp"
 
 namespace {
@@ -31,6 +32,9 @@ void print_usage() {
       "  --verbose                 enable informational logging\n"
       "  --help                    print this message\n");
 }
+
+/// The longest duration a signed count of nanoseconds holds.
+constexpr std::uint64_t kMaxNanos = static_cast<std::uint64_t>(INT64_MAX);
 
 [[nodiscard]] bool parse_u64(std::string_view text, std::uint64_t& out) {
   if (text.empty()) return false;
@@ -89,13 +93,13 @@ int main(int argc, char** argv) {
       config.snapshot_path = directory + "coordinator.bin";
       config.persist = true;
     } else if (flag == "--snapshot-interval-ms") {
-      if (!parse_u64(next("--snapshot-interval-ms"), number)) {
+      if (!parse_u64(next("--snapshot-interval-ms"), number) || number > kMaxNanos / 1000000ULL) {
         std::fprintf(stderr, "invalid --snapshot-interval-ms\n");
         return 2;
       }
       config.snapshot_interval_nanos = static_cast<std::int64_t>(number) * 1000000LL;
     } else if (flag == "--max-sessions") {
-      if (!parse_u64(next("--max-sessions"), number) || number == 0) {
+      if (!parse_u64(next("--max-sessions"), number) || number == 0 || number > UINT32_MAX) {
         std::fprintf(stderr, "invalid --max-sessions\n");
         return 2;
       }
@@ -107,7 +111,8 @@ int main(int argc, char** argv) {
       }
       config.server.max_frame_payload = static_cast<std::size_t>(number);
     } else if (flag == "--idle-seconds") {
-      if (!parse_u64(next("--idle-seconds"), number) || number == 0) {
+      if (!parse_u64(next("--idle-seconds"), number) || number == 0 ||
+          number > kMaxNanos / 1000000000ULL) {
         std::fprintf(stderr, "invalid --idle-seconds\n");
         return 2;
       }
@@ -120,6 +125,9 @@ int main(int argc, char** argv) {
       return 2;
     }
   }
+
+  // Naming another address is how the operator opens the service to other hosts.
+  config.loopback_only = itf::net::is_loopback_address(config.server.bind_host);
 
   if (config.server.auth_token.empty()) {
     std::fprintf(stderr, "--token is required: sessions are authenticated by default\n");
